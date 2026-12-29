@@ -26,21 +26,29 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential rsync python3 xz-utils
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential rsync python3 xz-utils zstd
 
       - name: Resolve SDK url
         id: sdk
         run: |
           DIR="https://downloads.openwrt.org/${{ matrix.base }}/targets/x86/64/"
-          FILE=$(curl -fsSL "$DIR" | grep -o 'openwrt-sdk-[^"<>]*Linux-x86_64\.tar\.xz' | head -1)
+          FILE=$(curl -fsSL "$DIR" | grep -o 'openwrt-sdk-[^"<>]*Linux-x86_64\.tar\.\(xz\|zst\)' | head -1)
           if [ -z "$FILE" ]; then echo "SDK not found at $DIR"; exit 1; fi
           echo "url=$DIR$FILE" >> "$GITHUB_OUTPUT"
           echo "file=$FILE" >> "$GITHUB_OUTPUT"
+          echo "resolved $FILE"
 
       - name: Download and extract SDK
         run: |
-          curl -fsSL "${{ steps.sdk.outputs.url }}" -o sdk.tar.xz
-          mkdir -p sdkroot && tar -xJf sdk.tar.xz -C sdkroot --strip-components=1
+          curl -fsSL "${{ steps.sdk.outputs.url }}" -o "${{ steps.sdk.outputs.file }}"
+          mkdir -p sdkroot
+          case "${{ steps.sdk.outputs.file }}" in
+            *.tar.zst) tar --zstd -xf "${{ steps.sdk.outputs.file }}" -C sdkroot --strip-components=1 ;;
+            *.tar.xz)  tar -xJf  "${{ steps.sdk.outputs.file }}" -C sdkroot --strip-components=1 ;;
+            *) echo "unknown archive"; exit 1 ;;
+          esac
           echo "SDK_DIR=$PWD/sdkroot" >> "$GITHUB_ENV"
 
       - name: Stage package
