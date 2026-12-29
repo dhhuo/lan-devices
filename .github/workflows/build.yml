@@ -67,6 +67,10 @@ jobs:
       - name: Feeds (jq, curl) via GitHub mirror
         working-directory: ${{ env.SDK_DIR }}
         run: |
+          # Ubuntu 26.04 默认 coreutils 为 uutils 版，OpenWrt 的 GNU install 检查会误判失败。
+          # 依赖已单独 apt 安装，这里直接落 prereq 标记，跳过器主机检查。
+          mkdir -p staging_dir/host
+          touch staging_dir/host/.prereq-build
           if [ -f feeds.conf.default ]; then
             sed 's#https://git.openwrt.org/feed/#https://github.com/openwrt/#' feeds.conf.default \
               | grep '^src-git packages' > feeds.conf || true
@@ -75,8 +79,8 @@ jobs:
             echo 'src-git packages https://github.com/openwrt/packages.git' > feeds.conf
           fi
           cat feeds.conf
-          ./scripts/feeds update packages
-          ./scripts/feeds install jq curl
+          FORCE=1 ./scripts/feeds update packages
+          FORCE=1 ./scripts/feeds install jq curl
           FORCE=1 make defconfig
 
       - name: Compile package
