@@ -61,7 +61,13 @@ jobs:
       - name: Feeds (jq, curl)
         working-directory: ${{ env.SDK_DIR }}
         run: |
-          ./scripts/feeds update -a
+          if [ ! -f feeds.conf ]; then
+            if [ -f feeds.conf.default ]; then
+              grep '^src-git packages' feeds.conf.default > feeds.conf || cp feeds.conf.default feeds.conf
+            fi
+          fi
+          cat feeds.conf
+          ./scripts/feeds update packages
           ./scripts/feeds install jq curl
           make defconfig
 
