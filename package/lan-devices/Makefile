@@ -21,7 +21,7 @@ define Package/lan-devices
   SECTION:=net
   CATEGORY:=Network
   TITLE:=LAN device inventory, live traffic and per-domain stats
-  DEPENDS:=+jq +curl +(PACKAGE_luci-base?luci-base)
+  DEPENDS:=+jq +curl +PACKAGE_luci-base:luci-base
   PKGARCH:=all
   URL:=https://github.com/dhhuo/lan-devices
 endef
