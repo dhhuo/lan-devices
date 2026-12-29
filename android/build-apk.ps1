@@ -1,4 +1,4 @@
-# 手工构建 APK（无需 Gradle）
+﻿# 手工构建 APK（无需 Gradle）
 # 签名密码来源（按优先级）：-KsPass 参数 > 环境变量 LAND_KS_PASS > 本地 .kspass 文件
 # .kspass 与 landev.keystore 都不要提交到仓库（见 .gitignore）
 param(
@@ -22,6 +22,20 @@ Set-Location $root
 $b = Join-Path $root 'build'
 if (Test-Path $b) { Remove-Item $b -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $b, "$b\gen", "$b\classes", "$b\dex" | Out-Null
+
+Write-Host '[0/7] 图标（仓库只存 base64，缺失时自动还原）'
+$iconSrc = Join-Path $root '..\tools\icons'
+Get-ChildItem (Join-Path $root 'res') -Directory -Filter 'mipmap-*' | ForEach-Object {
+    $png = Join-Path $_.FullName 'ic_launcher.png'
+    if (-not (Test-Path $png)) {
+        $b64f = Join-Path $iconSrc ($_.Name + '.png.b64')
+        if (Test-Path $b64f) {
+            $txt = (Get-Content -LiteralPath $b64f -Raw).Trim()
+            [System.IO.File]::WriteAllBytes($png, [Convert]::FromBase64String($txt))
+            Write-Host ('  restored ' + $png)
+        }
+    }
+}
 
 Write-Host '[1/7] aapt2 compile'
 & $AAPT2 compile --dir (Join-Path $root 'res') -o "$b\res.zip"

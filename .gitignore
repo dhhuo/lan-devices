@@ -22,6 +22,11 @@ android/build/samples/
 ui-*.png
 mobile-preview.png
 
+# 图标原件不入库，仓库只存 tools/icons/*.png.b64（构建时自动还原）
+android/res/mipmap-*/*.png
+android/icon_raw.png
+android/icon_1024.png
+
 # ---- 系统垃圾 ----
 Thumbs.db
 .DS_Store
