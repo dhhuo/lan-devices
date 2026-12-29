@@ -64,7 +64,7 @@ jobs:
           cp -r package/lan-devices "$SDK_DIR/package/lan-devices"
           ls -l "$SDK_DIR/package/lan-devices/src" | head -20
 
-      - name: Feeds (jq, curl) via GitHub mirror
+      - name: Feeds (jq, curl)
         working-directory: ${{ env.SDK_DIR }}
         run: |
           # Ubuntu 26.04 默认 coreutils 为 uutils 版，OpenWrt 的 GNU install 检查会误判失败。
@@ -72,11 +72,10 @@ jobs:
           mkdir -p staging_dir/host
           touch staging_dir/host/.prereq-build
           if [ -f feeds.conf.default ]; then
-            sed 's#https://git.openwrt.org/feed/#https://github.com/openwrt/#' feeds.conf.default \
-              | grep '^src-git packages' > feeds.conf || true
+            grep '^src-git packages' feeds.conf.default > feeds.conf || true
           fi
           if [ ! -s feeds.conf ]; then
-            echo 'src-git packages https://github.com/openwrt/packages.git' > feeds.conf
+            echo 'src-git packages https://git.openwrt.org/feed/packages.git' > feeds.conf
           fi
           cat feeds.conf
           FORCE=1 ./scripts/feeds update packages
