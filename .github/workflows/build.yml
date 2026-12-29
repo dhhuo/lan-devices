@@ -25,10 +25,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install tools
+      - name: Install host deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential rsync python3 xz-utils zstd
+          sudo apt-get install -y -qq \
+            build-essential gawk gettext git libncurses-dev libssl-dev \
+            python3 rsync unzip wget xsltproc zlib1g-dev xz-utils zstd \
+            file swig time subversion
 
       - name: Resolve SDK url
         id: sdk
@@ -58,13 +61,15 @@ jobs:
           cp -r package/lan-devices "$SDK_DIR/package/lan-devices"
           ls -l "$SDK_DIR/package/lan-devices/src" | head -20
 
-      - name: Feeds (jq, curl)
+      - name: Feeds (jq, curl) via GitHub mirror
         working-directory: ${{ env.SDK_DIR }}
         run: |
-          if [ ! -f feeds.conf ]; then
-            if [ -f feeds.conf.default ]; then
-              grep '^src-git packages' feeds.conf.default > feeds.conf || cp feeds.conf.default feeds.conf
-            fi
+          if [ -f feeds.conf.default ]; then
+            sed 's#https://git.openwrt.org/feed/#https://github.com/openwrt/#' feeds.conf.default \
+              | grep '^src-git packages' > feeds.conf || true
+          fi
+          if [ ! -s feeds.conf ]; then
+            echo 'src-git packages https://github.com/openwrt/packages.git' > feeds.conf
           fi
           cat feeds.conf
           ./scripts/feeds update packages
