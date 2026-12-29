@@ -1,0 +1,22 @@
+#!/bin/sh
+# 采样 10 分钟：各守护进程的 CPU ticks 与 RSS
+OUT=/tmp/perf-watch.log
+: >"$OUT"
+i=0
+while [ "$i" -le 60 ]; do
+	t=$(date +%s)
+	tot=$(awk '/^cpu /{s=0; for(k=2;k<=9;k++) s+=$k; print s}' /proc/stat)
+	line="$t $tot"
+	for n in lan-trafficd lan-hostd lan-dnsd dnsmasq clash; do
+		for p in $(pidof "$n" 2>/dev/null); do
+			[ -r "/proc/$p/stat" ] || continue
+			st=$(awk '{print $14" "$15}' "/proc/$p/stat" 2>/dev/null)
+			rss=$(awk '/^VmRSS/{print $2}' "/proc/$p/status" 2>/dev/null)
+			line="$line $n:$p:$st:${rss:-0}"
+		done
+	done
+	echo "$line" >>"$OUT"
+	i=$((i + 1))
+	sleep 10
+done
+echo "DONE $(date +%s)" >>"$OUT"

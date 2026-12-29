@@ -1,0 +1,321 @@
+#!/bin/sh
+# lan-devices - LAN 设备清单与识别 (OpenWrt / busybox ash)
+VERSION="1.0"
+DATA_DIR=/var/lib/lan-devices
+CONF_DIR=/etc/lan-devices
+OUI_FILE=$CONF_DIR/oui.csv
+OUI_DB=$CONF_DIR/oui.db
+BRAND_MAP=$CONF_DIR/brand.map
+JSON=$DATA_DIR/devices.json
+TRAFFIC=$DATA_DIR/traffic.json
+TSV=$DATA_DIR/devices.tsv
+LEASE=/tmp/dhcp.leases
+LANDEV=br-lan
+PORTS="22 53 80 443 515 631 5000 5001 5555 6095 7000 7681 8009 8096 8123 9100 10086 19998 32400 49152 56789"
+WEB_PORTS="5001 443 80 5000 8123 10086 19998 9000"
+TAB=$(printf '\t')
+
+mkdir -p "$DATA_DIR" "$CONF_DIR"
+
+oui_update() {
+	dbn="$OUI_DB.new"
+	: >"$dbn"
+	ok=0
+	for pair in oui/oui.csv oui28/mam.csv oui36/oui36.csv; do
+		code=$(curl -4 -sL -m 180 -o /tmp/oui.part -w "%{http_code}" "https://standards-oui.ieee.org/$pair")
+		if [ "$code" = "200" ]; then
+			awk -F, 'BEGIN{OFS="\t"}
+			{
+				p = $2; gsub(/"/, "", p)
+				if (p !~ /^[0-9A-Fa-f]+$/) next
+				v = $3
+				if (v ~ /^"/) { for (i = 4; i <= NF; i++) { v = v "," $i; if ($i ~ /"$/) break } }
+				gsub(/"/, "", v); gsub(/\t/, " ", v)
+				if (v != "") print p, v
+			}' /tmp/oui.part >>"$dbn"
+			ok=$((ok + 1))
+		else
+			echo "下载失败 $pair http=$code" >&2
+		fi
+	done
+	rm -f /tmp/oui.part
+	lines=$(wc -l <"$dbn")
+	if [ "$ok" = "3" ] && [ "${lines:-0}" -gt 10000 ]; then
+		[ -f "$OUI_DB" ] && cp -f "$OUI_DB" "$OUI_DB.bak"
+		mv -f "$dbn" "$OUI_DB"
+		echo "OUI 库已更新: $lines 条（MA-L / MA-M / MA-S 三类前缀）"
+	else
+		rm -f "$dbn"
+		echo "更新失败: 成功 $ok/3 个源, $lines 行" >&2
+		return 1
+	fi
+}
+
+oui_vendor() {
+	[ -s "$OUI_DB" ] || return 0
+	m=$(printf '%s' "$1" | tr -d ':-' | tr 'a-z' 'A-Z')
+	awk -F'\t' -v a="$(printf '%s' "$m" | cut -c1-9)" -v b="$(printf '%s' "$m" | cut -c1-7)" -v c="$(printf '%s' "$m" | cut -c1-6)" '
+	$1 == a { v = $2; done = 1; exit }
+	$1 == b && vb == "" { vb = $2 }
+	$1 == c && vc == "" { vc = $2 }
+	END { if (done) print v; else if (vb != "") print vb; else if (vc != "") print vc }' "$OUI_DB"
+}
+
+probe_ports() {
+	tf=$(mktemp)
+	for p in $PORTS; do
+		(timeout 2 socat -u -W1 /dev/null TCP:"$1":$p >/dev/null 2>&1 && echo "$p" >>"$tf") &
+	done
+	wait
+	sort -n "$tf" 2>/dev/null | tr '\n' ' '
+	rm -f "$tf"
+}
+
+# 输出: TITLE<TAB>SERVER
+web_fingerprint() {
+	title=""
+	server=""
+	for p in $2; do
+		case " $WEB_PORTS " in
+		*" $p "*)
+			hd=$(timeout 6 curl -4 -s -k -m 4 -I "https://$1:$p/" 2>/dev/null | tr -d '\r')
+			if [ -n "$hd" ]; then
+				sch=https
+			else
+				hd=$(timeout 6 curl -4 -s -k -m 4 -I "http://$1:$p/" 2>/dev/null | tr -d '\r')
+				sch=http
+			fi
+			[ -n "$hd" ] || continue
+			server=$(printf '%s' "$hd" | sed -n 's/^[Ss]erver: *//p' | head -1)
+			title=$(timeout 6 curl -4 -s -k -m 4 "$sch://$1:$p/" 2>/dev/null | tr -d '\r\n' | sed -n 's/.*<title>\([^<]*\)<\/title>.*/\1/p' | head -1)
+			[ -n "$title" ] || title=""
+			break
+			;;
+		esac
+	done
+	printf '%s\t%s' "$title" "$server"
+}
+
+ssdp_collect() {
+	SS=$TM/ssdp
+	printf 'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 3\r\nST: ssdp:all\r\n\r\n' >"$TM/msearch"
+	timeout 10 socat -t 8 - UDP-DATAGRAM:239.255.255.250:1900,broadcast <"$TM/msearch" >"$SS" 2>/dev/null
+	tr -d '\r' <"$SS" | sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]: *\(http[^ ]*\).*/\1/p' | sort -u >"$TM/locs"
+	: >"$TM/ssdp_tsv"
+	while IFS= read -r u; do
+		[ -n "$u" ] || continue
+		ip=$(printf '%s' "$u" | sed -n 's|^http://\([0-9.]*\)[:/].*|\1|p')
+		[ -n "$ip" ] || continue
+		x=$(timeout 6 curl -4 -s -m 5 "$u" 2>/dev/null | tr -d '\r\n')
+		fn=$(printf '%s' "$x" | sed -n 's/.*<friendlyName>\([^<]*\)<\/friendlyName>.*/\1/p' | head -1)
+		mf=$(printf '%s' "$x" | sed -n 's/.*<manufacturer>\([^<]*\)<\/manufacturer>.*/\1/p' | head -1)
+		md=$(printf '%s' "$x" | sed -n 's/.*<modelName>\([^<]*\)<\/modelName>.*/\1/p' | head -1)
+		dt=$(printf '%s' "$x" | sed -n 's/.*<deviceType>\([^<]*\)<\/deviceType>.*/\1/p' | head -1)
+		printf '%s\t%s\t%s\t%s\t%s\n' "$ip" "$fn" "$mf" "$md" "$dt" >>"$TM/ssdp_tsv"
+	done <"$TM/locs"
+}
+
+do_scan() {
+	TM=$(mktemp -d /tmp/landev.XXXXXX)
+	FORCE=0
+	[ "$1" = "full" ] && FORCE=1
+	# 上一轮的识别结果：已识别的设备不再重复做端口/HTTP 探测
+	if [ -f "$TSV" ]; then cp -f "$TSV" "$TM/known"; else : >"$TM/known"; fi
+	# 静态租约（逐段 uci get，避免解析歧义）
+	: >"$TM/static"
+	_i=0
+	while uci -q get "dhcp.@host[$_i]" >/dev/null 2>&1; do
+		_n=$(uci -q get "dhcp.@host[$_i].name")
+		_p=$(uci -q get "dhcp.@host[$_i].ip")
+		_m=$(uci -q get "dhcp.@host[$_i].mac")
+		if [ -n "$_m" ] && [ -n "$_p" ]; then
+			printf '%s %s %s\n' "$(echo "$_m" | tr 'a-z' 'A-Z')" "$_p" "${_n:--}" >>"$TM/static"
+		fi
+		_i=$((_i + 1))
+	done
+	awk '{print toupper($2), $3, $4}' "$LEASE" 2>/dev/null >"$TM/lease"
+	ip neigh show dev "$LANDEV" 2>/dev/null | awk '$1 ~ /^192\.168\./ && $2 == "lladdr" && $3 ~ /:/ {print toupper($3), $1}' >"$TM/neigh"
+
+	awk 'BEGIN{OFS="\t"}
+	FILENAME ~ /neigh/ { if ($1 ~ /:/) { on[$1]=1; if(!($1 in ip)) ip[$1]=$2 } next }
+	FILENAME ~ /static/ { if ($1 ~ /:/) { if ($3 != "") st[$1]=$3; if(!($1 in ip)) ip[$1]=$2 } next }
+	FILENAME ~ /lease/ { if ($1 ~ /:/) { if ($3 != "" && $3 != "*") lh[$1]=$3; if(!($1 in ip)) ip[$1]=$2 } next }
+	END { for (m in ip) if (m ~ /:/ && ip[m] ~ /^192\.168\./) { h = (m in lh ? lh[m] : (m in st ? st[m] : "")); if (h == "" ) h = "-"; print m, ip[m], h, (m in on ? 1 : 0) } }' \
+		"$TM/neigh" "$TM/static" "$TM/lease" >"$TM/work"
+
+	# ARP 只能说明"近期出现过"，再用 ping 确认是否真的在线
+	: >"$TM/alive"
+	while IFS="$TAB" read -r mac ip host online; do
+		if [ "$online" = "1" ]; then
+			(ping -c 1 -W 1 -q "$ip" >/dev/null 2>&1 && echo "$ip" >>"$TM/alive") &
+		fi
+	done <"$TM/work"
+	wait
+	awk -v alive="$TM/alive" 'BEGIN{OFS="\t"; while ((getline l < alive) > 0) a[l] = 1} { $4 = ($2 in a) ? 1 : 0; print }' "$TM/work" >"$TM/work2"
+	mv -f "$TM/work2" "$TM/work"
+
+	ssdp_collect
+
+	: >"$TM/rows"
+	while IFS="$TAB" read -r mac ip host online; do
+		[ -n "$ip" ] || continue
+		vendor=$(oui_vendor "$mac")
+		ports=""; title=""; server=""; kbrand=""; kmodel=""; ktype=""; skip=0
+		if [ "$FORCE" = "0" ] && [ -s "$TM/known" ]; then
+			kline=$(awk -F'\t' -v m="$mac" '$2==m{print $6"\t"$7"\t"$8"\t"$9"\t"$10"\t"$11"\t"$4"\t"$13; exit}' "$TM/known")
+			if [ -n "$kline" ]; then
+				kbrand=$(printf '%s' "$kline" | cut -f1)
+				kmodel=$(printf '%s' "$kline" | cut -f2)
+				ktype=$(printf '%s' "$kline" | cut -f3)
+				kports=$(printf '%s' "$kline" | cut -f4)
+				ktitle=$(printf '%s' "$kline" | cut -f5)
+				konline=$(printf '%s' "$kline" | cut -f7)
+				kts=$(printf '%s' "$kline" | cut -f8)
+				_now=$(date +%s)
+				# 6 小时内已经完整探测过且当时在线，就不再重复探端口
+				if [ "$konline" = "1" ] && [ -n "$kts" ] && [ "$kts" -gt $((_now - 21600)) ]; then
+					skip=1
+				fi
+			fi
+		fi
+		if [ "$skip" = "1" ]; then
+			ports="$kports"; title="$ktitle"
+		elif [ "$online" = "1" ]; then
+			ports=$(probe_ports "$ip")
+			fp=$(web_fingerprint "$ip" "$ports")
+			title=$(printf '%s' "$fp" | cut -f1)
+			server=$(printf '%s' "$fp" | cut -f2)
+		fi
+		sfn=""; smf=""; smd=""; sdt=""
+		if [ -s "$TM/ssdp_tsv" ]; then
+			line=$(awk -F'\t' -v ip="$ip" '$1==ip {print; exit}' "$TM/ssdp_tsv")
+			if [ -n "$line" ]; then
+				sfn=$(printf '%s' "$line" | cut -f2)
+				smf=$(printf '%s' "$line" | cut -f3)
+				smd=$(printf '%s' "$line" | cut -f4)
+				sdt=$(printf '%s' "$line" | cut -f5)
+			fi
+		fi
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+			"$ip" "$mac" "$host" "$online" "$vendor" "$ports" "$title" "$server" "$sfn" "$smf" "$smd" "$sdt" "$(date +%s)" "$kbrand" "$kmodel" "$ktype" >>"$TM/rows"
+	done <"$TM/work"
+
+	# 推断
+	awk -F'\t' -v MAP="$BRAND_MAP" 'BEGIN{OFS="\t"}
+	function hv(c) { return index("0123456789ABCDEF", toupper(c)) - 1 }
+	function sbrand(b,  i) {
+	  for (i = 1; i <= nm; i++) if (index(b, mp[i]) > 0) return mv[i]
+	  return b
+	}
+	BEGIN {
+	  if (MAP != "") while ((getline line < MAP) > 0) {
+	    if (line == "" || line ~ /^#/) continue
+	    split(line, a, "\t")
+	    if (a[1] != "" && a[2] != "") { nm++; mp[nm] = a[1]; mv[nm] = a[2] }
+	  }
+	}
+	{
+	  ip=$1; mac=$2; host=$3; on=$4; vendor=$5; ports=$6; title=$7; server=$8; sfn=$9; smf=$10; smd=$11; sdt=$12; ts=$13
+	  kb=$14; km=$15; kt=$16
+	  if (ip == "192.168.3.1") next
+	  if (title ~ /^[0-9][0-9][0-9] / || title ~ /[Pp]lain HTTP/ || title ~ /^([0-9]{3})$/) title = ""
+	  if (title ~ /[Ww]elcome|[Hh]ello!|[Ww]eb [Ss]tation|[Cc]ongratulations|[Ii]t works|[Nn]ot [Ff]ound|^Index of|^[Dd]irectory|登录|温馨提示/) title = ""
+	  lt = tolower(title)
+	  if (lt ~ /^(nginx|apache|lighttpd|openresty|microsoft-iis|uhttpd|caddy|tengine|iis)/) title = ""
+	  if (title ~ /[^ -~]/) title = ""
+	  b1 = hv(substr(mac,1,1)) * 16 + hv(substr(mac,2,1))
+	  isrand = int(b1 / 2) % 2
+	  brand = (kb!="" && kb!="未知") ? kb : (smf!="" ? smf : (vendor!="" ? vendor : "未知"))
+	  if (brand == "未知" && isrand) brand = "随机 MAC"
+	  if (brand != "未知" && brand != "随机 MAC") brand = sbrand(brand)
+	  model = (km!="") ? km : (smd!="" ? smd : (sfn!="" ? sfn : title))
+	  mlt = tolower(model)
+	  if (mlt ~ /^(nginx|apache|lighttpd|openresty|microsoft-iis|uhttpd|caddy|tengine|synology|linux)/ || model ~ /[Ww]elcome|[Hh]ello!|Web Station|[Cc]ongratulations/) model = ""
+	  if (length(model) > 40) model = substr(model, 1, 40)
+	  tl = tolower(title " " sfn " " smd " " server)
+	  if (tl ~ /synology|diskstation/) brand = "群晖"
+	  else if (tl ~ /openwrt|luci/) brand = "OpenWrt 设备"
+	  else if (tl ~ /huawei|honor/) brand = "华为"
+	  p = " " ports " "
+	  type = "未知"
+	  if (tl ~ /synology|diskstation/ || (p ~ / 5000 / && p ~ / 5001 /) || tolower(host) ~ /dsm|nas|synology/) type = "NAS(群晖类)"
+	  else if (p ~ / 9100 / || p ~ / 631 / || p ~ / 515 /) type = "打印机"
+	  else if (p ~ / 32400 /) type = "Plex 媒体服务器"
+	  else if (p ~ / 8009 /) type = "安卓电视/Chromecast"
+	  else if (p ~ / 8096 /) type = "Jellyfin 媒体服务器"
+	  else if (sdt ~ /MediaRenderer/ || sdt ~ /MediaServer/) type = "媒体设备"
+	  else if (tolower(host) ~ /iphone|ipad|redmi|xiaomi|mi-|huawei|honor|oppo|vivo|oneplus|realme|pixel|galaxy|k80|pad/) type = "手机/平板"
+	  else if (p ~ / 22 / && (p ~ / 80 / || p ~ / 443 /)) type = "Linux 设备"
+	  else if (p ~ / 7681 /) type = "Linux 设备"
+	  else if (p ~ / 53 /) type = "网络设备"
+	  if (kt != "" && kt != "未知") type = kt
+	  ev = ""
+	  if (vendor!="") ev = ev "oui;"
+	  if (title!="" || server!="") ev = ev "http;"
+	  if (sdt!="" || smd!="") ev = ev "ssdp;"
+	  if (ports!="") ev = ev "port;"
+	  gsub(/[\t]/," ",title); gsub(/[\t]/," ",model); gsub(/[\t]/," ",brand); gsub(/[\t]/," ",sfn)
+	  print ip, mac, host, on, vendor, brand, model, type, ports, title, sfn, ev, ts
+	}' "$TM/rows" >"$TSV.new"
+
+	if [ -s "$TSV.new" ]; then
+		mv -f "$TSV.new" "$TSV"
+	else
+		echo "扫描失败" >&2
+		rm -f "$TSV.new"
+		rm -rf "$TM"
+		return 1
+	fi
+
+	awk -F'\t' -v ts="$(date +%s)" 'BEGIN{ printf "{\"ts\":%s,\"devices\":[", ts }
+	{ if (NR>1) printf ","
+	  gsub(/["\\]/,"",$0)
+	  printf "{\"ip\":\"%s\",\"mac\":\"%s\",\"host\":\"%s\",\"online\":%s,\"vendor\":\"%s\",\"brand\":\"%s\",\"model\":\"%s\",\"type\":\"%s\",\"ports\":\"%s\",\"title\":\"%s\",\"ssdp_name\":\"%s\",\"evidence\":\"%s\"}", $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12 }
+	END { printf "]}\n" }' "$TSV" >"$JSON.new"
+	mv -f "$JSON.new" "$JSON"
+	echo "扫描完成: $(wc -l <"$TSV") 台设备"
+	rm -rf "$TM"
+}
+
+do_list() {
+	[ -f "$TSV" ] || do_scan || return 1
+	awk -F'\t' 'BEGIN{ printf "%-15s %-18s %-12s %-4s %-20s %-26s %s\n","IP","MAC","名称","在线","品牌","型号/标题","类型" }
+	{ printf "%-15s %-18s %-12s %-4s %-20s %-26s %s\n", $1,$2,substr($3,1,11),(($4=="1")?"是":"否"),substr($6,1,19),substr($7,1,25),$8 }' "$TSV"
+}
+
+do_show() {
+	[ -f "$TSV" ] || do_scan || return 1
+	awk -F'\t' -v q="$1" '
+	index($1,q)>0 || index(toupper($2),toupper(q))>0 {
+	  print "IP      : " $1; print "MAC     : " $2; print "名称    : " $3
+	  print "在线    : " ($4=="1"?"是":"否"); print "厂商(OUI): " $5; print "品牌    : " $6
+	  print "型号    : " $7; print "类型    : " $8; print "端口    : " $9
+	  print "标题    : " $10; print "SSDP    : " $11; print "证据    : " $12; print "扫描时间: " strftime("%Y-%m-%d %H:%M:%S", $13)
+	  f=1
+	}
+	END { if (!f) { print "未找到: " q; exit 1 } }' "$TSV"
+}
+
+case "$1" in
+scan) do_scan "$2" ;;
+list) do_list ;;
+json) [ -f "$JSON" ] || do_scan; cat "$JSON"; echo ;;
+traffic) [ -f "$TRAFFIC" ] || echo '{"ts":0,"interval":5,"devices":{}}'; cat "$TRAFFIC"; echo ;;
+hosts) [ -f "$DATA_DIR/hosts.json" ] || echo '{"ts":0,"devices":{}}'; cat "$DATA_DIR/hosts.json"; echo ;;
+daily) [ -f "$DATA_DIR/daily.json" ] || echo '{"retain":90,"days":[],"devices":{},"totals":{}}'; cat "$DATA_DIR/daily.json"; echo ;;
+dns) [ -f "$DATA_DIR/dns.json" ] || echo '{"ts":0,"interval":5,"devices":{}}'; cat "$DATA_DIR/dns.json"; echo ;;
+show) [ -n "$2" ] || { echo "用法: lan-devices show <ip|mac>"; exit 1; }; do_show "$2" ;;
+oui) [ -n "$2" ] || { echo "用法: lan-devices oui <mac>"; exit 1; }; v=$(oui_vendor "$2"); echo "${v:-未收录（可能是随机 MAC 或本地私有前缀）}" ;;
+oui-update) oui_update ;;
+*)
+	echo "lan-devices $VERSION - 局域网设备清单与识别"
+	echo "  lan-devices scan           扫描识别（已识别设备只做在线确认）"
+	echo "  lan-devices scan full      强制全量重新探测"
+	echo "  lan-devices list           表格"
+	echo "  lan-devices json           JSON"
+	echo "  lan-devices show <ip|mac>  详情"
+	echo "  lan-devices dns            DNS反查明细（直连/内网/IPv6）"
+	echo "  lan-devices oui <mac>      查厂商归属"
+	echo "  lan-devices oui-update     更新厂商库（MA-L/MA-M/MA-S 三库合并）"
+	;;
+esac

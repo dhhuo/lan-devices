@@ -1,0 +1,13 @@
+{
+	"admin/status/lan-devices": {
+		"title": "局域网设备",
+		"order": 48,
+		"action": {
+			"type": "view",
+			"path": "lan-devices"
+		},
+		"depends": {
+			"acl": [ "luci-app-lan-devices" ]
+		}
+	}
+}

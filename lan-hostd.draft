@@ -1,0 +1,97 @@
+#!/bin/sh
+# lan-hostd - 按域名统计每台局域网设备的上下行流量
+# 数据源：Clash /connections API（fake-ip 全量接管，metadata.host 即真实域名）
+DATA_DIR=/var/lib/lan-devices
+CONF_DIR=/etc/lan-devices
+HOSTS_TSV=$DATA_DIR/hosts.tsv
+HOSTS_JSON=$DATA_DIR/hosts.json
+CONN_STATE=$DATA_DIR/clash-conn.state
+TOTALS=$CONF_DIR/hosts.totals
+TM=/tmp/lan-hostd
+INTERVAL=5
+API=http://127.0.0.1:9090/connections
+TAB=$(printf '\t')
+
+mkdir -p "$DATA_DIR" "$CONF_DIR" "$TM"
+
+if [ -f "$CONF_DIR/clash.env" ]; then
+	. "$CONF_DIR/clash.env"
+fi
+if [ -z "$CLASH_SECRET" ]; then
+	CLASH_SECRET=$(grep -h -m1 "^secret:" /etc/openclash/*.yaml 2>/dev/null | head -1 | awk '{print $2}' | tr -d "'\"")
+fi
+if [ -z "$CLASH_SECRET" ]; then
+	CLASH_SECRET=$(grep -h -m1 "^secret:" /etc/openclash/config.yaml 2>/dev/null | head -1 | awk '{print $2}' | tr -d "'\"")
+fi
+
+: >"$HOSTS_TSV"
+[ -f "$TOTALS" ] && cat "$TOTALS" >"$HOSTS_TSV"
+: >"$CONN_STATE"
+
+save_totals() {
+	cp -f "$HOSTS_TSV" "$TOTALS.tmp" 2>/dev/null && mv -f "$TOTALS.tmp" "$TOTALS"
+}
+
+emit_json() {
+	head -1 "$TM/hostlines" >"$HOSTS_JSON.tmp" 2>/dev/null || echo '{"ts":0,"devices":{}}' >"$HOSTS_JSON.tmp"
+	mv -f "$HOSTS_JSON.tmp" "$HOSTS_JSON"
+}
+
+round=0
+while true; do
+	json=$(curl -s -m 4 -H "Authorization: Bearer $CLASH_SECRET" "$API" 2>/dev/null)
+	if [ -z "$json" ]; then
+		sleep "$INTERVAL"
+		continue
+	fi
+
+	printf '%s' "$json" | jq -r '
+		.connections[]? | select(.metadata.sourceIP | startswith("192.168.3.")) |
+		select(.metadata.sourceIP != "192.168.3.1") |
+		[ .id,
+		  .metadata.sourceIP,
+		  (if (.metadata.host // "") != "" then .metadata.host
+		   else ((.metadata.destinationIP) + ":" + ((.metadata.destinationPort|tostring))) end),
+		  (.upload // 0),
+		  (.download // 0),
+		  ((.chains // []) | join(">"))
+		] | @tsv' >"$TM/cur" 2>/dev/null
+
+	awk -v st="$TM/prev" -v cur="$TM/cur" -v nst="$TM/next" -v tsv="$HOSTS_TSV" -v now="$1" -v OFS="\t" '
+	BEGIN {
+		# 读上一轮连接快照
+		while ((getline line < st) > 0) {
+			split(line, f, "\t")
+			prev_up[f[1]] = f[4]; prev_down[f[1]] = f[5]
+		}
+		close(st)
+	}
+	{
+		id=$1; src=$2; host=$3; up=$4+0; down=$5+0; pol=$6
+		du = up - (id in prev_up ? prev_up[id] : 0)
+		dd = down - (id in prev_down ? prev_down[id] : 0)
+		if (du < 0) du = 0
+		if (dd < 0) dd = 0
+		key = src "|" host
+		U[key] += du; D[key] += dd
+		POL[key] = pol
+		print id, src, host, up, down > nst
+	}
+	END {
+		# 合并到累计表
+		while ((getline line < tsv) > 0) {
+			split(line, g, "\t")
+			k = g[1] "|" g[2]
+			EU[k] = g[3]+0; ED[k] = g[4]+0; EL[k] = g[5]+0; EP[k] = g[6]
+		}
+		close(tsv)
+		for (k in U) { EU[k] += U[k]; ED[k] += D[k]; EL[k] = now; EP[k] = POL[k] }
+		for (k in EU) { if (k in U) continue; }   # 保留旧记录
+		printf "" > tsv
+		for (k in EU) print k_split(k), EU[k], ED[k], EL[k], EP[k] > tsv
+	}
+	function k_split(k,   a) { return substr(k, 1, 0) }  # placeholder
+	' "" "$TM/prev" 2>/dev/null
+	# 上面的写法不适用，改为下面的独立 awk 合并
+	break
+done

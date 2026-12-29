@@ -1,0 +1,126 @@
+#!/bin/sh
+# lan-daily - 按天结算每台设备的流量（总量 + 分类构成）
+# 由 cron 每小时触发：跨天后把「当前累计 - 昨日基线」记入上一天
+DATA_DIR=/var/lib/lan-devices
+CONF_DIR=/etc/lan-devices
+HOSTS=$DATA_DIR/hosts.tsv
+DAILY_H=$CONF_DIR/daily-hosts.tsv
+DAILY_D=$CONF_DIR/daily-device.tsv
+BASE_H=$CONF_DIR/baseline-hosts.tsv
+BASE_D=$CONF_DIR/baseline-device.tsv
+LAST=$CONF_DIR/daily.last
+JSON=$DATA_DIR/daily.json
+RETAIN=90
+TM=/tmp/lan-daily
+
+mkdir -p "$TM" "$CONF_DIR"
+touch "$DAILY_H" "$DAILY_D"
+today=$(date +%F)
+
+snapshot_h() {
+	[ -s "$HOSTS" ] || { : >"$TM/cur_h"; return; }
+	jq -Rn --argjson ts 0 -f "$CONF_DIR/hosts.jq" "$HOSTS" 2>/dev/null |
+		jq -r '.sums | to_entries[] | .key as $k | .value[] | [$k, .cat, .down, .up] | @tsv' >"$TM/cur_h" 2>/dev/null
+	[ -s "$TM/cur_h" ] || : >"$TM/cur_h"
+}
+
+snapshot_d() {
+	/usr/sbin/lan-devices traffic 2>/dev/null |
+		jq -r '.devices | to_entries[] | [.key, .value.rx, .value.tx] | @tsv' >"$TM/cur_d" 2>/dev/null
+	[ -s "$TM/cur_d" ] || : >"$TM/cur_d"
+}
+
+settle() {
+	day="$1"
+
+	snapshot_h
+	awk -v d="$day" -v OFS='\t' '
+		BEGIN { FS = "\t" }
+		FILENAME == ARGV[1] { base[$1 "|" $2] = $3 "|" $4; next }
+		{
+			k = $1 "|" $2
+			if (k in base) {
+				split(base[k], b, "|")
+				dd = $3 - b[1]; du = $4 - b[2]
+				if (dd < 0) dd = 0
+				if (du < 0) du = 0
+			} else { dd = $3; du = $4 }
+			if (dd > 0 || du > 0) print d, $1, $2, dd, du
+		}
+	' "$BASE_H" "$TM/cur_h" >>"$DAILY_H"
+	mv -f "$TM/cur_h" "$BASE_H"
+
+	snapshot_d
+	awk -v d="$day" -v OFS='\t' '
+		BEGIN { FS = "\t" }
+		FILENAME == ARGV[1] { base[$1] = $2 "|" $3; next }
+		{
+			if ($1 in base) {
+				split(base[$1], b, "|")
+				dd = $2 - b[1]; du = $3 - b[2]
+				if (dd < 0) dd = 0
+				if (du < 0) du = 0
+			} else { dd = $2; du = $3 }
+			if (dd > 0 || du > 0) print d, $1, dd, du
+		}
+	' "$BASE_D" "$TM/cur_d" >>"$DAILY_D"
+	mv -f "$TM/cur_d" "$BASE_D"
+}
+
+prune() {
+	cutoff=$(date -d "@$(( $(date +%s) - RETAIN * 86400 ))" +%F 2>/dev/null)
+	[ -n "$cutoff" ] || return 0
+	awk -v c="$cutoff" -F'\t' '$1 >= c' "$DAILY_H" >"$TM/h.tmp" && mv -f "$TM/h.tmp" "$DAILY_H"
+	awk -v c="$cutoff" -F'\t' '$1 >= c' "$DAILY_D" >"$TM/d.tmp" && mv -f "$TM/d.tmp" "$DAILY_D"
+}
+
+build_json() {
+	cutoff=$(date -d "@$(( $(date +%s) - RETAIN * 86400 ))" +%F 2>/dev/null)
+	jq -Rn --argjson retain "$RETAIN" --arg cutoff "${cutoff:-0000-00-00}" '
+		[inputs | select(length > 0) | split("\t")
+		 | select(length >= 5)
+		 | {d: .[0], src: .[1], cat: .[2],
+		    down: ((.[3] | tonumber?) // 0), up: ((.[4] | tonumber?) // 0)}
+		 | select(.d >= $cutoff)] as $recs
+		| {
+		    retain: $retain,
+		    days: ($recs | map(.d) | unique | sort | reverse),
+		    devices: ($recs
+		      | group_by(.src)
+		      | map({key: .[0].src,
+		             value: (group_by(.d)
+		               | map({key: .[0].d,
+		                      value: {
+		                        down: (map(.down) | add // 0),
+		                        up: (map(.up) | add // 0),
+		                        cats: (group_by(.cat)
+		                          | map({key: .[0].cat,
+		                                 value: {down: (map(.down) | add // 0),
+		                                         up: (map(.up) | add // 0)}})
+		                          | from_entries)
+		                      }}) | from_entries)}) | from_entries),
+		    totals: ($recs
+		      | group_by(.d)
+		      | map({key: .[0].d,
+		             value: {down: (map(.down) | add // 0), up: (map(.up) | add // 0)}})
+		      | from_entries)
+		  }
+	' "$DAILY_H" >"$JSON.tmp" 2>/dev/null && mv -f "$JSON.tmp" "$JSON"
+}
+
+if [ ! -f "$LAST" ]; then
+	snapshot_h && mv -f "$TM/cur_h" "$BASE_H"
+	snapshot_d && mv -f "$TM/cur_d" "$BASE_D"
+	date +%F >"$LAST"
+	build_json
+	exit 0
+fi
+
+last=$(cat "$LAST" 2>/dev/null)
+if [ "$last" != "$today" ]; then
+	settle "$last"
+	prune
+	date +%F >"$LAST"
+fi
+
+build_json

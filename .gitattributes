@@ -1,0 +1,27 @@
+* text=auto
+
+# 路由器上执行的脚本必须是 LF，否则 shebang 会失效
+*.sh text eol=lf
+*.init text eol=lf
+lan-devices text eol=lf
+lan-trafficd text eol=lf
+lan-hostd text eol=lf
+lan-dnsd text eol=lf
+lan-daily text eol=lf
+lan-ip6map text eol=lf
+dns-chain-guard text eol=lf
+landev.cgi text eol=lf
+perf-watch text eol=lf
+uci-defaults/* text eol=lf
+brand.map text eol=lf
+*.jq text eol=lf
+*.awk text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+
+# 二进制
+*.png binary
+*.apk binary
+*.keystore binary

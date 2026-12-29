@@ -1,0 +1,19 @@
+#!/bin/sh
+# lan-ip6map - 生成 IPv6 邻居地址 -> 设备 IPv4 的映射
+# 用途: 把 IPv6 直连流量归到对应设备（conntrack 里 IPv6 连接源地址不是 192.168.3.x）
+DATA=/var/lib/lan-devices
+OUT=$DATA/ip6map.tsv
+mkdir -p "$DATA"
+[ -f "$DATA/devices.tsv" ] || exit 0
+ip -6 neigh show dev br-lan 2>/dev/null | awk '
+BEGIN {
+	while ((getline l < "/var/lib/lan-devices/devices.tsv") > 0) {
+		split(l, a, "\t")
+		if (a[2] != "") m[toupper(a[2])] = a[1]
+	}
+}
+$2 == "lladdr" && $1 ~ /:/ && $1 !~ /^fe80/ {
+	mac = toupper($3)
+	if ((mac in m) && m[mac] != "" && m[mac] != "192.168.3.1")
+		print $1 "\t" m[mac] "\t" mac
+}' >"$OUT.new" 2>/dev/null && mv -f "$OUT.new" "$OUT"

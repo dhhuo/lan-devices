@@ -1,0 +1,84 @@
+#!/bin/sh
+# lan-trafficd - 每台 LAN 设备的实时/累计流量采集（基于 conntrack 增量）
+DATA=/var/lib/lan-devices
+STATE=$DATA/ct.state
+TSV=$DATA/traffic.tsv
+JSON=$DATA/traffic.json
+IP6MAP=$DATA/ip6map.tsv
+PERSIST=/etc/lan-devices/traffic.totals
+INTERVAL=5
+LANN="192.168.3."
+
+mkdir -p "$DATA" /etc/lan-devices
+[ -f "$PERSIST" ] || : >"$PERSIST"
+cp -f "$PERSIST" "$TSV" 2>/dev/null || : >"$TSV"
+[ -f "$STATE" ] || : >"$STATE"
+
+save() {
+	cp -f "$TSV" "$PERSIST" 2>/dev/null
+}
+trap 'save; exit 0' TERM INT
+
+round=0
+while :; do
+	firstrun=0
+	[ -s "$STATE" ] || firstrun=1
+	cat /proc/net/nf_conntrack >/tmp/lt.ct 2>/dev/null
+	awk -v state="$STATE" -v map6="$IP6MAP" -v delta="/tmp/lt.delta" -v lan="$LANN" -v statenew="/tmp/lt.state.new" -v firstrun="$firstrun" '
+	function v(s, a) { split(s, a, "="); return a[2] }
+	function norm(x) { if ((x in m6) && m6[x] != "") return m6[x]; return x }
+	BEGIN {
+		while ((getline l < state) > 0) { split(l, f, " "); pa[f[1]] = f[2]; pb[f[1]] = f[3] }
+		close(state)
+		while ((getline l < map6) > 0) { split(l, f, "\t"); if (f[2] != "") m6[f[1]] = f[2] }
+		close(map6)
+		if (firstrun) delta = "/dev/null"
+	}
+	{
+		rest = $0; n = 0
+		while (match(rest, /src=[^ ]+ dst=[^ ]+ sport=[^ ]+ dport=[^ ]+ packets=[^ ]+ bytes=[^ ]+/)) {
+			seg = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH); n++
+			split(seg, a, " ")
+			if (n == 1) { asrc = v(a[1]); asp = v(a[3]); adp = v(a[4]); ab = v(a[6]) }
+			else if (n == 2) { bsrc = v(a[1]); bsp = v(a[3]); bdp = v(a[4]); bb = v(a[6]) }
+		}
+		if (n < 2) next
+		key = asrc ":" asp ">" bsrc ":" bdp
+		s1 = norm(asrc); s2 = norm(bsrc)
+		if (s1 ~ ("^" lan)) { tx = ab; rx = bb; ip = s1 }
+		else if (s2 ~ ("^" lan)) { tx = bb; rx = ab; ip = s2 }
+		else next
+		dtx = tx - pa[key]; if (dtx < 0) dtx = 0
+		drx = rx - pb[key]; if (drx < 0) drx = 0
+		otx[ip] += dtx; orx[ip] += drx
+		print key, tx, rx > statenew
+	}
+	END {
+		for (ip in otx) print ip, otx[ip], orx[ip] > delta
+		close(delta); close(statenew)
+	}' /tmp/lt.ct
+	[ -f /tmp/lt.state.new ] && mv -f /tmp/lt.state.new "$STATE"
+	[ -f /tmp/lt.delta ] || : >/tmp/lt.delta
+
+	awk -v interval="$INTERVAL" -v ts="$(date +%s)" -v json="$JSON.new" -v tsvnew="$TSV.new" '
+		FILENAME ~ /traffic.tsv/ { tx[$1] = $2; rx[$1] = $3; seen[$1] = 1; next }
+		FILENAME ~ /delta/ { tx[$1] += $2; rx[$1] += $3; dtx[$1] = $2; drx[$1] = $3; seen[$1] = 1; next }
+		END {
+			printf "{\"ts\":%s,\"interval\":%s,\"devices\":{", ts, interval > json
+			k = 0
+			for (i in seen) {
+				print i, tx[i], rx[i] > tsvnew
+				if (k++) printf "," > json
+				printf "\"%s\":{\"tx\":%d,\"rx\":%d,\"txrate\":%d,\"rxrate\":%d}", i, tx[i], rx[i], (dtx[i] + 0) * 8 / interval, (drx[i] + 0) * 8 / interval > json
+			}
+			printf "}}\n" > json
+			close(json); close(tsvnew)
+		}' "$TSV" /tmp/lt.delta
+	mv -f "$TSV.new" "$TSV" 2>/dev/null
+	mv -f "$JSON.new" "$JSON" 2>/dev/null
+	rm -f /tmp/lt.delta
+
+	round=$((round + 1))
+	[ $((round % 60)) -eq 0 ] && save
+	sleep "$INTERVAL"
+done

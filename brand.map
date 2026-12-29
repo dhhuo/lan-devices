@@ -1,0 +1,34 @@
+# 厂商名 -> 页面显示短名（前匹配优先，越具体越靠前）
+# 格式: 匹配子串 <TAB> 显示名
+Beijing Xiaomi	小米
+Xiaomi Communications	小米
+Xiaomi Inc	小米
+Espressif	乐鑫
+SHENZHEN MERCURY	水星
+Mercury	水星
+Biostar	映泰
+Synology	群晖
+ASUSTek	华硕
+Huawei Device	华为
+Huawei Technologies	华为
+Hon Hai	鸿海
+Intel Corporate	英特尔
+Realtek	瑞昱
+MediaTek	联发科
+Qualcomm	高通
+Shenzhen Cudy	Cudy
+Cudy	Cudy
+TP-LINK	TP-LINK
+Samsung	三星
+Honor Device	荣耀
+vivo	vivo
+OPPO	OPPO
+OnePlus	一加
+ZTE	中兴
+Tenda	腾达
+H3C	新华三
+Raspberry Pi	树莓派
+Broadcom	博通
+Liteon	光宝
+AzureWave	海华
+Murata	村田

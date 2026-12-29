@@ -1,0 +1,128 @@
+#!/bin/sh
+# lan-hostd - 按域名统计每台局域网设备的上下行流量
+# 数据源：Clash /connections（fake-ip 全量接管，metadata.host 为真实域名）
+DATA_DIR=/var/lib/lan-devices
+CONF_DIR=/etc/lan-devices
+HOSTS_TSV=$DATA_DIR/hosts.tsv
+HOSTS_JSON=$DATA_DIR/hosts.json
+CONN_STATE=$DATA_DIR/clash-conn.state
+TOTALS=$CONF_DIR/hosts.totals
+TM=/tmp/lan-hostd
+INTERVAL=5
+KEEP_SEC=604800
+API=http://127.0.0.1:9090/connections
+
+mkdir -p "$DATA_DIR" "$CONF_DIR" "$TM"
+
+if [ -f "$CONF_DIR/clash.env" ]; then
+	. "$CONF_DIR/clash.env"
+fi
+if [ -z "$CLASH_SECRET" ]; then
+	CLASH_SECRET=$(grep -h -m1 "^secret:" /etc/openclash/6.yaml 2>/dev/null | awk '{print $2}' | tr -d "'\"")
+fi
+if [ -z "$CLASH_SECRET" ]; then
+	CLASH_SECRET=$(grep -h -m1 "^secret:" /etc/openclash/*.yaml 2>/dev/null | head -1 | awk '{print $2}' | tr -d "'\"")
+fi
+
+if [ -f "$TOTALS" ] && [ ! -s "$HOSTS_TSV" 2>/dev/null ]; then
+	cp -f "$TOTALS" "$HOSTS_TSV"
+fi
+[ -f "$HOSTS_TSV" ] || : >"$HOSTS_TSV"
+
+save_totals() {
+	[ -s "$HOSTS_TSV" ] && cp -f "$HOSTS_TSV" "$TOTALS.tmp" && mv -f "$TOTALS.tmp" "$TOTALS"
+}
+
+build_json() {
+	ts=$(date +%s)
+	jq -Rn --argjson ts "$ts" -f "$CONF_DIR/hosts.jq" "$HOSTS_TSV" >"$HOSTS_JSON.tmp" 2>/dev/null &&
+		mv -f "$HOSTS_JSON.tmp" "$HOSTS_JSON"
+}
+
+round=0
+while true; do
+	json=$(curl -s -m 4 -H "Authorization: Bearer $CLASH_SECRET" "$API" 2>/dev/null)
+	if [ -z "$json" ]; then
+		sleep "$INTERVAL"
+		continue
+	fi
+
+	printf '%s' "$json" | jq -r '
+		.connections[]?
+		| select((.metadata.sourceIP // "") | startswith("192.168.3."))
+		| select(.metadata.sourceIP != "192.168.3.1")
+		| [ .id,
+		    .metadata.sourceIP,
+		    (if ((.metadata.host // "") != "") then .metadata.host
+		     else ((.metadata.destinationIP // "") + ":" + ((.metadata.destinationPort // 0) | tostring))
+		     end),
+		    (.upload // 0),
+		    (.download // 0),
+		    ((.chains // []) | join(">"))
+		  ] | @tsv' >"$TM/cur" 2>/dev/null
+
+	if [ -s "$TM/cur" ]; then
+		now=$(date +%s)
+
+		awk -v nst="$TM/next" -v del="$TM/delta" '
+			BEGIN { FS = "\t"; OFS = "\t" }
+			FILENAME == ARGV[1] {
+				if ($0 == "") next
+				split($0, f, "\t")
+				pu[f[1]] = f[4] + 0; pd[f[1]] = f[5] + 0
+				next
+			}
+			{
+				id = $1; src = $2; host = $3; up = $4 + 0; down = $5 + 0; pol = $6
+				du = up - ((id in pu) ? pu[id] : 0)
+				dd = down - ((id in pd) ? pd[id] : 0)
+				if (du < 0) du = 0
+				if (dd < 0) dd = 0
+				print id, src, host, up, down > nst
+				print src, host, du, dd, pol > del
+			}
+		' "$CONN_STATE" "$TM/cur"
+
+		awk -v now="$now" -v keep="$KEEP_SEC" -v out="$TM/tsv.new" '
+			BEGIN { FS = "\t"; OFS = "\t" }
+			FILENAME == ARGV[1] {
+				if ($0 == "") next
+				split($0, g, "\t")
+				k = g[1] "|" g[2]
+				eu[k] = g[3] + 0; ed[k] = g[4] + 0; el[k] = g[5] + 0
+				if (!(k in seen)) { seen[k] = 1; order[++n] = k }
+				next
+			}
+			{
+				k = $1 "|" $2
+				if (!(k in seen)) { seen[k] = 1; order[++n] = k }
+				eu[k] += $3 + 0; ed[k] += $4 + 0; el[k] = now
+				if ($5 != "") ep[k] = $5
+			}
+			END {
+				for (i = 1; i <= n; i++) {
+					k = order[i]
+					if (el[k] + keep < now) continue
+					split(k, a, "|")
+					print a[1], a[2], eu[k], ed[k], el[k], ep[k] > out
+				}
+			}
+		' "$HOSTS_TSV" "$TM/delta"
+
+		[ -s "$TM/tsv.new" ] && mv -f "$TM/tsv.new" "$HOSTS_TSV"
+		if [ -s "$TM/next" ]; then
+			mv -f "$TM/next" "$CONN_STATE"
+		else
+			: >"$CONN_STATE"
+		fi
+
+		build_json
+
+		round=$((round + 1))
+		if [ $((round % 60)) -eq 0 ]; then
+			save_totals
+		fi
+	fi
+
+	sleep "$INTERVAL"
+done

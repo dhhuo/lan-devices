@@ -1,0 +1,91 @@
+name: build-packages
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: openwrt-23.05
+            base: releases/23.05.5
+          - label: openwrt-24.10
+            base: releases/24.10.4
+          - label: openwrt-snapshot
+            base: snapshots
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq build-essential rsync python3 xz-utils
+
+      - name: Resolve SDK url
+        id: sdk
+        run: |
+          DIR="https://downloads.openwrt.org/${{ matrix.base }}/targets/x86/64/"
+          FILE=$(curl -fsSL "$DIR" | grep -o 'openwrt-sdk-[^"<>]*Linux-x86_64\.tar\.xz' | head -1)
+          if [ -z "$FILE" ]; then echo "SDK not found at $DIR"; exit 1; fi
+          echo "url=$DIR$FILE" >> "$GITHUB_OUTPUT"
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Download and extract SDK
+        run: |
+          curl -fsSL "${{ steps.sdk.outputs.url }}" -o sdk.tar.xz
+          mkdir -p sdkroot && tar -xJf sdk.tar.xz -C sdkroot --strip-components=1
+          echo "SDK_DIR=$PWD/sdkroot" >> "$GITHUB_ENV"
+
+      - name: Stage package
+        run: |
+          sh tools/sync-src.sh
+          rm -rf "$SDK_DIR/package/lan-devices"
+          cp -r package/lan-devices "$SDK_DIR/package/lan-devices"
+          ls -l "$SDK_DIR/package/lan-devices/src" | head -20
+
+      - name: Feeds (jq, curl)
+        working-directory: ${{ env.SDK_DIR }}
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install jq curl
+          make defconfig
+
+      - name: Compile package
+        working-directory: ${{ env.SDK_DIR }}
+        run: |
+          make package/lan-devices/compile V=s -j"$(nproc)"
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          find "$SDK_DIR/bin" -type f \( -name 'lan-devices*.ipk' -o -name 'lan-devices*.apk' \) -exec cp -v {} dist/ \;
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lan-devices-${{ matrix.label }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

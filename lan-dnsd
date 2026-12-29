@@ -1,0 +1,149 @@
+#!/bin/sh
+# lan-dnsd - 用 dnsmasq 查询日志给"未经 Clash 的连接"补域名
+# 覆盖: 直连(真实 IP)、IPv6 直连、内网互访；fake-ip 段跳过（Clash 已统计，避免重复）
+DATA=/var/lib/lan-devices
+PERSIST_DIR=/etc/lan-devices
+LOG=/tmp/dnsmasq.log
+OFF=$DATA/dnslog.offset
+IPMAP=$DATA/dns-ipmap.tsv
+IP6MAP=$DATA/ip6map.tsv
+STATE=$DATA/dns-ct.state
+TSV=$DATA/dns.tsv
+JSON=$DATA/dns.json
+PERSIST=$PERSIST_DIR/dns.totals
+INTERVAL=5
+LANN="192.168.3."
+RETAIN=86400
+
+mkdir -p "$DATA" "$PERSIST_DIR"
+[ -f "$PERSIST" ] || : >"$PERSIST"
+cp -f "$PERSIST" "$TSV" 2>/dev/null || : >"$TSV"
+[ -s "$STATE" ] || : >"$STATE"
+[ -f "$IPMAP" ] || : >"$IPMAP"
+[ -f "$OFF" ] || echo 0 >"$OFF"
+
+save() { cp -f "$TSV" "$PERSIST" 2>/dev/null; }
+trap 'save; exit 0' TERM INT
+
+round=0
+while :; do
+	now=$(date +%s)
+
+	# 1) dnsmasq 日志增量 -> IP<->域名 映射
+	sz=$(wc -c <"$LOG" 2>/dev/null | tr -d " ")
+	[ -z "$sz" ] && sz=0
+	prev=$(cat "$OFF" 2>/dev/null | tr -d " ")
+	[ -z "$prev" ] && prev=0
+	[ "$sz" -lt "$prev" ] && prev=0
+	if [ "$sz" -gt "$prev" ]; then
+		tail -c +$((prev + 1)) "$LOG" 2>/dev/null | awk -v now="$now" '
+		{
+			if (match($0, / is [0-9a-fA-F:.]+$/)) {
+				ip = substr($0, RSTART + 4)
+				head = substr($0, 1, RSTART - 1)
+				n = split(head, a, " ")
+				name = a[n]
+				if (name ~ /[A-Za-z]/) print ip "\t" name "\t" (now + 1800)
+			}
+		}' >>"$IPMAP" 2>/dev/null
+		echo "$sz" >"$OFF"
+	fi
+	awk -v now="$now" '$3 > now' "$IPMAP" 2>/dev/null | tail -4000 >"$IPMAP.n" && mv -f "$IPMAP.n" "$IPMAP"
+
+	# 2) conntrack 增量，按 设备+对端 聚合，对端换成域名
+	firstrun=0
+	[ -s "$STATE" ] || firstrun=1
+	cat /proc/net/nf_conntrack >/tmp/ld.ct 2>/dev/null
+	awk -v state="$STATE" -v map="$IPMAP" -v map6="$IP6MAP" -v lan="$LANN" -v delta="/tmp/ld.delta" \
+		-v statenew="/tmp/ld.state.new" -v firstrun="$firstrun" '
+	function v(s, a) { split(s, a, "="); return a[2] }
+	function norm(x) { if ((x in m6) && m6[x] != "") return m6[x]; return x }
+	BEGIN {
+		while ((getline l < state) > 0) { split(l, f, " "); pa[f[1]] = f[2]; pb[f[1]] = f[3] }
+		close(state)
+		while ((getline l < map) > 0) { split(l, f, "\t"); ipn[f[1]] = f[2] }
+		close(map)
+		while ((getline l < map6) > 0) { split(l, f, "\t"); if (f[2] != "") m6[f[1]] = f[2] }
+		close(map6)
+		if (firstrun) { delta = "/dev/null" }
+	}
+	{
+		rest = $0; n = 0
+		while (match(rest, /src=[^ ]+ dst=[^ ]+ sport=[^ ]+ dport=[^ ]+ packets=[^ ]+ bytes=[^ ]+/)) {
+			seg = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH); n++
+			split(seg, a, " ")
+			if (n == 1) { asrc = v(a[1]); adst = v(a[2]); asp = v(a[3]); adp = v(a[4]); ab = v(a[6]) }
+			else if (n == 2) { bsrc = v(a[1]); bdst = v(a[2]); bb = v(a[6]) }
+		}
+		if (n < 2) next
+		key = asrc ":" asp ">" bsrc ":" adp
+		s1 = norm(asrc); s2 = norm(bsrc)
+		if (s1 ~ ("^" lan)) { tx = ab; rx = bb; ip = s1; peer = adst }
+		else if (s2 ~ ("^" lan)) { tx = bb; rx = ab; ip = s2; peer = adst }
+		else next
+		dtx = tx - pa[key]; if (dtx < 0) dtx = 0
+		drx = rx - pb[key]; if (drx < 0) drx = 0
+		print key, tx, rx > statenew
+		if (dtx + drx <= 0) next
+		peer = norm(peer)
+		if (peer ~ /^198\.18\./) next
+		if (peer ~ ("^" lan)) nm = "内网互访"
+		else if (peer in ipn) nm = ipn[peer]
+		else nm = peer
+		print ip "\t" nm "\t" drx "\t" dtx > delta
+	}
+	END { close(delta); close(statenew) }' /tmp/ld.ct
+	[ -f /tmp/ld.state.new ] && mv -f /tmp/ld.state.new "$STATE"
+	[ -f /tmp/ld.delta ] || : >/tmp/ld.delta
+
+	# 3) 合并 + 生成 json
+	awk -v now="$now" -v tsv="$TSV" -v tsvnew="$TSV.new" -v json="$JSON.new" \
+		-v interval="$INTERVAL" -v retain="$RETAIN" -v map="$IPMAP" '
+	BEGIN {
+		while ((getline l < map) > 0) { split(l, f, "\t"); ipn[f[1]] = f[2] }
+		close(map)
+	}
+	FILENAME ~ /dns\.tsv$/ {
+		n2 = $2
+		if ($2 ~ /^[0-9a-fA-F:.]+$/ && ($2 in ipn)) n2 = ipn[$2]
+		k = $1 "|" n2
+		dn[k] += $3; up[k] += $4
+		if ($5 > last[k]) last[k] = $5
+		devs[$1] = 1
+		next
+	}
+	FILENAME ~ /ld\.delta/ {
+		k = $1 "|" $2
+		dn[k] += $3; up[k] += $4
+		if (last[k] < now) last[k] = now
+		devs[$1] = 1
+		next
+	}
+	END {
+		printf "{\"ts\":%d,\"interval\":%d,\"devices\":{", now, interval > json
+		dcount = 0
+		for (d in devs) {
+			cnt = 0; buf = ""
+			for (k in dn) {
+				split(k, kp, "|")
+				if (kp[1] != d) continue
+				if (last[k] < now - retain) continue
+				print kp[1] "\t" kp[2] "\t" dn[k] "\t" up[k] "\t" last[k] > tsvnew
+				buf = buf sprintf("%s{\"host\":\"%s\",\"down\":%d,\"up\":%d,\"last\":%d}", (cnt++ ? "," : ""), kp[2], dn[k], up[k], last[k])
+			}
+			if (!cnt) continue
+			printf "%s\"%s\":[%s]", (dcount++ ? "," : ""), d, buf > json
+		}
+		printf "}}\n" > json
+		close(json); close(tsvnew)
+	}' "$TSV" /tmp/ld.delta
+	mv -f "$TSV.new" "$TSV" 2>/dev/null
+	mv -f "$JSON.new" "$JSON" 2>/dev/null
+	rm -f /tmp/ld.delta
+
+	round=$((round + 1))
+	# 每小时让 dnsmasq 把内存缓存 dump 到日志，补齐 IP<->域名 映射
+	[ $((round % 720)) -eq 0 ] && kill -USR1 "$(pidof dnsmasq)" 2>/dev/null
+	[ $((round % 60)) -eq 0 ] && save
+	sleep "$INTERVAL"
+done

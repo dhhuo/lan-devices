@@ -1,0 +1,33 @@
+#!/bin/sh
+# 首次安装后自动初始化：生成 API 令牌、登记 cron、启用守护进程
+# 由 OpenWrt 的 uci-defaults 在首次启动时执行一次，成功后自删
+
+E=/etc/lan-devices
+mkdir -p "$E"
+
+if [ ! -f "$E/api.env" ]; then
+	T=$(tr -dc 'a-f0-9' </dev/urandom 2>/dev/null | head -c 32)
+	[ -n "$T" ] || T="$(awk 'BEGIN{srand();printf "%08x%08x%08x%08x",rand()*4294967295,rand()*4294967295,rand()*4294967295,rand()*4294967295}')"
+	printf 'LAND_TOKEN=%s\n' "$T" >"$E/api.env"
+	chmod 600 "$E/api.env"
+fi
+
+CRON=/etc/crontabs/root
+touch "$CRON"
+add_cron() {
+	grep -qF "$1" "$CRON" 2>/dev/null || echo "$1" >>"$CRON"
+}
+
+add_cron '0 * * * * /usr/sbin/lan-devices scan >/dev/null 2>&1'
+add_cron '5 * * * * /usr/sbin/lan-daily >/dev/null 2>&1'
+add_cron '* * * * * /usr/sbin/lan-ip6map >/dev/null 2>&1'
+add_cron '* * * * * /usr/sbin/dns-chain-guard >/dev/null 2>&1'
+
+for s in lan-trafficd lan-hostd lan-dnsd; do
+	[ -x "/etc/init.d/$s" ] || continue
+	"/etc/init.d/$s" enable >/dev/null 2>&1
+	"/etc/init.d/$s" restart >/dev/null 2>&1
+done
+
+/etc/init.d/cron restart >/dev/null 2>&1
+exit 0

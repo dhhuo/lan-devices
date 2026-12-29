@@ -1,0 +1,11 @@
+{
+	"luci-app-lan-devices": {
+		"description": "Grant exec access for lan-devices helper",
+		"read": {
+			"file": {
+				"/usr/sbin/lan-devices": [ "exec" ]
+			}
+		},
+		"write": {}
+	}
+}

@@ -1,0 +1,28 @@
+# ---- 构建产物 ----
+android/build/
+android/*.apk
+android/*.apk.idsig
+package/*/src/
+package/*/*.ipk
+package/*/*.apk
+dist/
+
+# ---- 密钥 / 密码（绝不入库）----
+android/landev.keystore
+android/.kspass
+*.keystore
+*.jks
+*.pem
+*.key
+.kspass
+api.env
+
+# ---- 含真实内网信息的样例与截图 ----
+android/build/samples/
+ui-*.png
+mobile-preview.png
+
+# ---- 系统垃圾 ----
+Thumbs.db
+.DS_Store
+*.swp

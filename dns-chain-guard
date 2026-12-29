@@ -1,0 +1,62 @@
+#!/bin/sh
+# dns-chain-guard - 保证 DNS 链路: 客户端 -> nft(:53) -> dnsmasq(53) -> Clash(7874)
+# 目标: dnsmasq 能看到每台设备的查询（用于域名统计），Clash 正常分流
+# 若 Clash 不在，则回退 dnsmasq 到系统 resolv，保证不断网
+# 由 cron 每分钟调用
+
+CH=openclash_dns_redirect
+TBL="inet fw4"
+LOG=/tmp/dnsmasq.log
+MAXSZ=3145728   # 3MB 截断
+
+D=dnsmasq
+clash_up=0
+netstat -lnt 2>/dev/null | grep -qE ":7874[[:space:]]" && clash_up=1
+
+rotate_log() {
+    [ -f "$LOG" ] || return 0
+    sz=$(wc -c <"$LOG" 2>/dev/null | tr -d " ")
+    [ -z "$sz" ] && sz=0
+    if [ "${sz:-0}" -gt $MAXSZ ]; then
+        tail -c 1000000 "$LOG" > /tmp/dnsmasq.tail 2>/dev/null
+        cat /tmp/dnsmasq.tail > "$LOG" 2>/dev/null
+        rm -f /tmp/dnsmasq.tail
+    fi
+}
+
+if [ "$clash_up" = "1" ]; then
+    # 1) nft 劫持目标必须是 dnsmasq 的 53，不是 Clash 的 7874
+    for h in $(nft -a list chain $TBL $CH 2>/dev/null | awk '/redirect to :7874/{for(i=1;i<=NF;i++) if($i=="handle") print $(i+1)}'); do
+        nft delete rule $TBL $CH handle $h 2>/dev/null
+    done
+    cnt=$(nft list chain $TBL $CH 2>/dev/null | grep -c 'redirect to :53')
+    if [ "${cnt:-0}" -lt 2 ]; then
+        nft insert rule $TBL $CH meta nfproto ipv4 meta l4proto { tcp, udp } th dport 53 counter redirect to :53 comment "DNS-to-dnsmasq" 2>/dev/null
+        nft insert rule $TBL $CH ip6 nexthdr { tcp, udp } th dport 53 counter redirect to :53 comment "DNS-to-dnsmasq" 2>/dev/null
+    fi
+    # 2) dnsmasq 上游指向 Clash，且记录查询
+    changed=0
+    [ "$(uci -q get dhcp.@$D[0].noresolv)" = "1" ] || { uci set dhcp.@$D[0].noresolv=1; changed=1; }
+    uci -q get dhcp.@$D[0].server | grep -q "127.0.0.1#7874" || {
+        uci -q delete dhcp.@$D[0].server
+        uci add_list dhcp.@$D[0].server="127.0.0.1#7874"
+        changed=1
+    }
+    [ "$(uci -q get dhcp.@$D[0].logqueries)" = "1" ] || { uci set dhcp.@$D[0].logqueries=1; changed=1; }
+    [ "$(uci -q get dhcp.@$D[0].logfacility)" = "$LOG" ] || { uci set dhcp.@$D[0].logfacility="$LOG"; changed=1; }
+    if [ "$changed" = "1" ]; then
+        uci commit dhcp
+        /etc/init.d/dnsmasq restart 2>/dev/null
+        logger -t dns-chain-guard "dnsmasq 配置已修正并重启"
+    fi
+    rotate_log
+else
+    # Clash 不在: 恢复系统 resolv，避免全屋断网；记录停摆
+    if [ "$(uci -q get dhcp.@$D[0].noresolv)" = "1" ]; then
+        uci set dhcp.@$D[0].noresolv=0
+        uci -q delete dhcp.@$D[0].server
+        uci commit dhcp
+        /etc/init.d/dnsmasq restart 2>/dev/null
+        logger -t dns-chain-guard "Clash 未运行，dnsmasq 已回退系统 DNS"
+    fi
+fi
