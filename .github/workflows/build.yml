@@ -29,9 +29,12 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            build-essential gawk gettext git libncurses-dev libssl-dev \
+            build-essential coreutils gawk gettext git libncurses-dev libssl-dev \
             python3 rsync unzip wget xsltproc zlib1g-dev xz-utils zstd \
             file swig time subversion
+          # OpenWrt prereq 会校验 GNU 工具；新版 Ubuntu 可能默认用 uutils coreutils，这里打印便于排查
+          which install || true
+          install --version 2>&1 | head -2 || true
 
       - name: Resolve SDK url
         id: sdk
@@ -74,12 +77,12 @@ jobs:
           cat feeds.conf
           ./scripts/feeds update packages
           ./scripts/feeds install jq curl
-          make defconfig
+          FORCE=1 make defconfig
 
       - name: Compile package
         working-directory: ${{ env.SDK_DIR }}
         run: |
-          make package/lan-devices/compile V=s -j"$(nproc)"
+          FORCE=1 make package/lan-devices/compile V=s -j"$(nproc)"
 
       - name: Collect artifacts
         run: |
