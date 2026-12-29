@@ -21,7 +21,9 @@ define Package/lan-devices
   SECTION:=net
   CATEGORY:=Network
   TITLE:=LAN device inventory, live traffic and per-domain stats
-  DEPENDS:=+jq +curl +PACKAGE_luci-base:luci-base
+  # 运行时依赖：只声明、不自动拉起编译（+ 号会自动把依赖纳入构建，
+  # 而 SDK 里 curl 需要先编 libopenssl 等库，纯脚本包没必要拖这么多）
+  DEPENDS:=jq curl
   PKGARCH:=all
   URL:=https://github.com/dhhuo/lan-devices
 endef
