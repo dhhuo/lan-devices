@@ -110,4 +110,4 @@ android/               安卓 App 源码与构建脚本
 
 ## License
 
-MIT
+Apache License 2.0 — 见 [LICENSE](LICENSE)。

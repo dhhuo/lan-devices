@@ -12,7 +12,7 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=lan-devices
 PKG_VERSION:=$(shell cat $(CURDIR)/src/VERSION 2>/dev/null || echo 1.0.0)
 PKG_RELEASE:=1
-PKG_LICENSE:=MIT
+PKG_LICENSE:=Apache-2.0
 PKG_MAINTAINER:=huohuo
 
 include $(INCLUDE_DIR)/package.mk
