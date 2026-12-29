@@ -22,15 +22,27 @@
 
 ### 从 Releases 安装
 
-```sh
-# OpenWrt 23.05 / 24.10（opkg）
-opkg install lan-devices_1.0.0_all.ipk
+在 [Releases](https://github.com/dhhuo/lan-devices/releases) 下载对应分支的包：
 
-# OpenWrt 25.12 / SNAPSHOT（apk）
+| 固件分支 | 包管理器 | 文件名 |
+|---|---|---|
+| 23.05.x | opkg | `lan-devices_1.0.0-1_all.ipk` |
+| 24.10.x | opkg | `lan-devices_1.0.0-r1_all.ipk` |
+| 25.12 / SNAPSHOT | apk | `lan-devices-1.0.0-r1.apk` |
+
+```sh
+# 23.05 / 24.10（opkg）
+opkg update && opkg install jq curl        # 先补运行时依赖（多数固件已自带）
+opkg install ./lan-devices_1.0.0-1_all.ipk
+
+# 25.12 / SNAPSHOT（apk）
+apk add jq curl
 apk add --allow-untrusted ./lan-devices-1.0.0-r1.apk
 ```
 
-依赖 `jq`、`curl`；有 LuCI 时装 `luci-base`，页面自动出现在「状态 → 局域网设备」。
+安装包不写死依赖，是为了让 CI 只用 SDK 就能打包（否则会连带编译 curl、libopenssl 等一串库）。
+运行时需要 `jq`、`curl`；有 LuCI 时装 `luci-base`，页面自动出现在「状态 → 局域网设备」。
+缺依赖时首次安装会往系统日志写一条提示。
 
 ### 首次配置
 
@@ -76,9 +88,11 @@ ls bin/packages/*/base/lan-devices*
 
 | OpenWrt 分支 | 产物 |
 |---|---|
-| 23.05.x | `lan-devices_*_all.ipk` |
-| 24.10.x | `lan-devices_*_all.ipk` |
-| SNAPSHOT（25.12+） | `lan-devices-*_all.apk` |
+| 23.05.x | `lan-devices_1.0.0-1_all.ipk` |
+| 24.10.x | `lan-devices_1.0.0-r1_all.ipk` |
+| SNAPSHOT（25.12+） | `lan-devices-1.0.0-r1.apk` |
+
+打 `v*` tag 时还会把这几个包附到 GitHub Release。
 
 ## 目录
 
