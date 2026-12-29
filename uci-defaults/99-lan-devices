@@ -5,6 +5,12 @@
 E=/etc/lan-devices
 mkdir -p "$E"
 
+# 运行时依赖检查（安装包不再把 jq/curl 列为 DEPENDS，避免构建机连带编译）
+for b in jq curl; do
+	command -v "$b" >/dev/null 2>&1 || \
+		logger -t lan-devices "缺少 $b，请执行: opkg update && opkg install $b"
+done
+
 if [ ! -f "$E/api.env" ]; then
 	T=$(tr -dc 'a-f0-9' </dev/urandom 2>/dev/null | head -c 32)
 	[ -n "$T" ] || T="$(awk 'BEGIN{srand();printf "%08x%08x%08x%08x",rand()*4294967295,rand()*4294967295,rand()*4294967295,rand()*4294967295}')"

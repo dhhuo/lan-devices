@@ -21,9 +21,11 @@ define Package/lan-devices
   SECTION:=net
   CATEGORY:=Network
   TITLE:=LAN device inventory, live traffic and per-domain stats
-  # 运行时依赖：只声明、不自动拉起编译（+ 号会自动把依赖纳入构建，
-  # 而 SDK 里 curl 需要先编 libopenssl 等库，纯脚本包没必要拖这么多）
-  DEPENDS:=jq curl
+  # 运行时需要 jq、curl（官方源 / 多数固件已自带）。
+  # 这里不写进 DEPENDS：DEPENDS 会要求构建机先把依赖编出来，
+  # 而 SDK 里 curl 依赖 libopenssl 等库，纯脚本包不该为此拖一长串编译。
+  # 安装前请先 opkg update && opkg install jq curl。
+  DEPENDS:=
   PKGARCH:=all
   URL:=https://github.com/dhhuo/lan-devices
 endef
